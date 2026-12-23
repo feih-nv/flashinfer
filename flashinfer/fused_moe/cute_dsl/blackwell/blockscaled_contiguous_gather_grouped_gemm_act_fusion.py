@@ -219,11 +219,9 @@ def _large_limit_clamped_relu2(x, limit):
 
 # Pre-FC2 epilogue (``pre_fc2_routing``). Its per-element work bounds the
 # GEMM1 tile time; two measures reduce it without changing any result bit:
-# - BF16 rounding in pairs: one cvt.rn.bf16x2.f32 rounds two values. Each half
-#   is rounded to nearest even exactly like cvt.rn.bf16.f32; the only possible
-#   difference is a NaN payload, and NaN can only reach the first two roundings,
-#   whose results pass through max(v, 0) (returns 0 for NaN) before anything
-#   else uses them.
+# - Packed BF16 rounding and arithmetic preserve each rounding boundary.
+#   NaN payload differences in the first two roundings are discarded by
+#   max(v, 0), which returns zero for NaN.
 # - Compact tiles: a tile with at most PRE_FC2_COMPACT_ROWS valid rows (decode)
 #   stages the BF16-rounded alpha * acc of its valid rows in shared memory, so
 #   all 128 epilogue threads share the per-element work of those rows instead
@@ -265,6 +263,26 @@ def _round_to_bf16x2(a, b, *, loc=None, ip=None):
     return _f32x2_asm(
         "{ .reg .b32 p; cvt.rn.bf16x2.f32 p, $3, $2; "
         "shl.b32 $0, p, 16; and.b32 $1, p, 0xffff0000; }",
+        a,
+        b,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _relu2_bf16x2(a, b, *, loc=None, ip=None):
+    """Round two soft-clamped values to BF16, apply ReLU, square, and widen."""
+    return _f32x2_asm(
+        "{\n"
+        ".reg .b32 p, z;\n"
+        "mov.b32 z, 0;\n"
+        "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+        "max.bf16x2 p, p, z;\n"
+        "mul.rn.bf16x2 p, p, p;\n"
+        "shl.b32 $0, p, 16;\n"
+        "and.b32 $1, p, 0xffff0000;\n"
+        "}",
         a,
         b,
         loc=loc,
@@ -4051,8 +4069,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         Per element, the reference's operations:
         v = bf16(x * alpha) (skipped when ``staged``: xs already hold it),
         v = bf16(L * tanh.approx(div.full(v, L))), v = max(v, 0),
-        v = bf16(v * v), result = bf16(v * route_weight),
-        with each BF16 rounding done for a pair of values by one packed cvt.
+        v = bf16(v * v), result = bf16(v * route_weight).
+        The vectorized path performs ReLU and squaring in packed BF16.
+        Both paths retain every BF16 rounding and use div.full for the clamp.
         """
         assert len(xs) % 2 == 0
 
@@ -4064,10 +4083,25 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
         if staged:
             v = list(xs)
+        elif self.vectorized_f32:
+            v = []
+            alpha_pair = (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val))
+            for j in range(0, len(xs), 2):
+                scaled = cute.arch.mul_packed_f32x2((xs[j], xs[j + 1]), alpha_pair)
+                v.extend(_round_to_bf16x2(scaled[0], scaled[1]))
         else:
             v = rnd([x * cutlass.Float32(alpha_val) for x in xs])
         d = [_div_full_f32(x, clamp_limit) for x in v]
-        v = rnd([clamp_limit * _tanh_approx_f32(x) for x in d])
+        clamped = [clamp_limit * _tanh_approx_f32(x) for x in d]
+        if self.vectorized_f32:
+            out = []
+            route_pair = (route_weight, route_weight)
+            for j in range(0, len(clamped), 2):
+                act = _relu2_bf16x2(clamped[j], clamped[j + 1])
+                weighted = cute.arch.mul_packed_f32x2(act, route_pair)
+                out.extend(_round_to_bf16x2(weighted[0], weighted[1]))
+            return out
+        v = rnd(clamped)
         v = [cute.arch.fmax(x, cutlass.Float32(0.0)) for x in v]
         v = rnd([x * x for x in v])
         return rnd([x * route_weight for x in v])
